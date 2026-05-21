@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { lstat, mkdir, open, rm, symlink, writeFile, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, rm, symlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 import { cac } from "cac";
@@ -387,10 +387,13 @@ async function spawnSidecarRuntime(request: {
 }): Promise<{ pid: number }> {
   const { args: stampArgs, env } = createAppStamp(request.config, request.appName);
   const sidecarConfig = request.config.apps[request.appName];
+  const sidecarCwd = request.appName === APP_KEYS.WEB
+    ? path.join(request.config.workspaceRoot, "apps/web")
+    : request.config.workspaceRoot;
   const spawned = await spawnBackgroundProcess({
     args: [request.config.tsxCliPath, sidecarConfig.sidecarEntryPath, ...stampArgs],
     command: process.execPath,
-    cwd: request.config.workspaceRoot,
+    cwd: sidecarCwd,
     detached: true,
     env: {
       ...process.env,
@@ -435,7 +438,6 @@ async function spawnWebRuntime(config: ToolDevConfig, options: CliOptions): Prom
 
   try {
     await ensureWebDevNodeModules(config);
-    await writeWebDevTsconfig(config);
     await logHandle.write(`\n[tools-dev] launching web at ${new Date().toISOString()}\n`);
     await logHandle.write(`[tools-dev] proxying web API requests to daemon port ${daemonPort}\n`);
     return await spawnSidecarRuntime({
@@ -447,8 +449,6 @@ async function spawnWebRuntime(config: ToolDevConfig, options: CliOptions): Prom
           path.join(config.workspaceRoot, "node_modules"),
         ]),
         [SIDECAR_ENV.DAEMON_PORT]: daemonPort,
-        [SIDECAR_ENV.WEB_DIST_DIR]: config.apps.web.nextDistDir,
-        [SIDECAR_ENV.WEB_TSCONFIG_PATH]: config.apps.web.nextTsconfigPath,
         [SIDECAR_ENV.WEB_PORT]: String(webPort ?? 0),
         PORT: String(webPort ?? 0),
         ...(options.parentPid == null ? {} : { [TOOLS_DEV_PARENT_PID_ENV]: String(options.parentPid) }),
@@ -486,26 +486,6 @@ async function ensureWebDevNodeModules(config: ToolDevConfig): Promise<void> {
   if (current?.isSymbolicLink()) return;
   if (current != null) await rm(runtimeNodeModules, { force: true, recursive: true });
   await symlink(webNodeModules, runtimeNodeModules, "junction");
-}
-
-async function writeWebDevTsconfig(config: ToolDevConfig): Promise<void> {
-  const webRoot = path.join(config.workspaceRoot, "apps/web");
-  const tsconfigPath = config.apps.web.nextTsconfigPath;
-  const tsconfigDir = path.dirname(tsconfigPath);
-  const sourceTsconfig = path.join(webRoot, "tsconfig.json");
-  const relativeSourceTsconfig = (path.relative(tsconfigDir, sourceTsconfig) || "./tsconfig.json").replaceAll("\\", "/");
-
-  await mkdir(tsconfigDir, { recursive: true });
-  await writeFile(
-    tsconfigPath,
-    `${JSON.stringify({
-      extends: relativeSourceTsconfig,
-      compilerOptions: {
-        plugins: [{ name: "next" }],
-      },
-    }, null, 2)}\n`,
-    "utf8",
-  );
 }
 
 async function spawnDesktopRuntime(config: ToolDevConfig, options: CliOptions): Promise<{ pid: number }> {

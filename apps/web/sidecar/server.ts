@@ -376,7 +376,7 @@ async function stopStandaloneChild(child: ChildProcess): Promise<void> {
 
 async function probeStandaloneBackend(origin: string): Promise<boolean> {
   return await new Promise<boolean>((resolveProbe) => {
-    const request = createHttpRequest(new URL("/", origin), { method: "HEAD", timeout: 800 }, (response) => {
+    const request = createHttpRequest(new URL("/app-icon.svg", origin), { method: "GET", timeout: 800 }, (response) => {
       response.resume();
       resolveProbe(true);
     });
@@ -439,6 +439,71 @@ async function startStandaloneBackend(webRoot: string): Promise<StandaloneBacken
     standaloneRunning = false;
     standaloneExitReason = `code=${code ?? "null"} signal=${signal ?? "null"}`;
     console.error(`[open-design web] standalone Next.js server exited ${standaloneExitReason}`);
+  });
+
+  try {
+    await waitForStandaloneBackendReady(child, origin);
+  } catch (error) {
+    await stopStandaloneChild(child).catch(() => undefined);
+    throw error;
+  }
+
+  return {
+    exitReason() {
+      return standaloneExitReason;
+    },
+    isRunning() {
+      return standaloneRunning && child.exitCode == null && child.signalCode == null;
+    },
+    origin,
+    async stop() {
+      await stopStandaloneChild(child);
+    },
+  };
+}
+
+async function startDevBackend(webRoot: string): Promise<StandaloneBackend> {
+  const nextBin = require.resolve("next/dist/bin/next");
+  const port = await reserveTcpPort(STANDALONE_BACKEND_HOST);
+  const origin = resolveStandaloneBackendOrigin(port);
+  const daemonPort = process.env[DAEMON_PORT_ENV];
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_PATH;
+  delete childEnv[SIDECAR_ENV.BASE];
+  delete childEnv[SIDECAR_ENV.DAEMON_PORT];
+  delete childEnv[SIDECAR_ENV.IPC_BASE];
+  delete childEnv[SIDECAR_ENV.IPC_PATH];
+  delete childEnv[SIDECAR_ENV.NAMESPACE];
+  delete childEnv[SIDECAR_ENV.SOURCE];
+  delete childEnv[WEB_DIST_DIR_ENV];
+  delete childEnv[WEB_PORT_ENV];
+  delete childEnv[SIDECAR_ENV.WEB_TSCONFIG_PATH];
+  delete childEnv[WEB_OUTPUT_MODE_ENV];
+  delete childEnv[WEB_STANDALONE_ROOT_ENV];
+  delete childEnv.OD_WEB_PROD;
+  delete childEnv[TOOLS_DEV_PARENT_PID_ENV];
+  console.log(`[open-design web] starting next dev from ${webRoot} on ${origin}`);
+  const child = spawn(process.execPath, [nextBin, "dev", "--hostname", STANDALONE_BACKEND_HOST, "--port", String(port)], {
+    cwd: webRoot,
+    env: {
+      ...childEnv,
+      ...(daemonPort == null ? {} : { [DAEMON_PORT_ENV]: daemonPort }),
+      WATCHPACK_POLLING: "true",
+      PORT: String(port),
+    },
+    stdio: ["ignore", "inherit", "inherit"],
+    ...(process.platform === "win32" ? { windowsHide: true } : {}),
+  });
+  await new Promise<void>((resolveSpawn, rejectSpawn) => {
+    child.once("error", rejectSpawn);
+    child.once("spawn", resolveSpawn);
+  });
+  let standaloneRunning = true;
+  let standaloneExitReason: string | null = null;
+  child.once("exit", (code, signal) => {
+    standaloneRunning = false;
+    standaloneExitReason = `code=${code ?? "null"} signal=${signal ?? "null"}`;
+    console.error(`[open-design web] next dev exited ${standaloneExitReason}`);
   });
 
   try {
@@ -611,7 +676,34 @@ async function startRegularNextSidecar(
   runtime: SidecarRuntimeContext<SidecarStamp>,
   webRoot: string,
 ): Promise<WebSidecarHandle> {
-  const app = createNextApp({ dev: process.env.OD_WEB_PROD !== "1" && runtime.mode === "dev", dir: webRoot });
+  // Next 16 route discovery in this monorepo depends on process.cwd(), not
+  // just the explicit `dir` option. Keep the dedicated web sidecar process
+  // rooted at the package directory so app routes are registered correctly.
+  if (process.cwd() !== webRoot) {
+    process.chdir(webRoot);
+  }
+  const devMode = process.env.OD_WEB_PROD !== "1" && runtime.mode === "dev";
+  if (devMode) {
+    const daemonOrigin = resolveDaemonOrigin();
+    const backend = await startDevBackend(webRoot);
+    const httpServer = createHttpServer(createDaemonProxyHandler(daemonOrigin, async (request, response) => {
+      if (!backend.isRunning()) {
+        response.statusCode = 502;
+        response.end(`next dev is not running${backend.exitReason() == null ? "" : ` (${backend.exitReason()})`}`);
+        return;
+      }
+      const target = resolveHttpProxyTarget(backend.origin, request.url);
+      if (target == null) {
+        response.statusCode = 400;
+        response.end("invalid request URL");
+        return;
+      }
+      await proxyHttpRequest(target, request, response);
+    }));
+
+    return await createWebSidecarHandle(runtime, httpServer, backend.stop, backend.isRunning);
+  }
+  const app = createNextApp({ dev: devMode, dir: webRoot });
   await prepareNextApp(app, webRoot);
 
   const daemonOrigin = resolveDaemonOrigin();
